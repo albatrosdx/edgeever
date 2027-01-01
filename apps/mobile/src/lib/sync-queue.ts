@@ -16,9 +16,10 @@ import {
   type SyncRunResult,
 } from "@edgeever/shared/mobile-native";
 import { readMobileMemoDraft } from "./mobile-drafts";
+import { getMobileInstanceScope } from "./mobile-instance-scope";
 
 const LEGACY_SYNC_QUEUE_KEY = "edgeever.mobile.syncQueue.v1";
-const SYNC_QUEUE_KEY_PREFIX = "edgeever.mobile.syncQueue.v2";
+const v2QueueKey = (instance: string) => `edgeever.mobile.syncQueue.v2:${encodeURIComponent(instance)}`;
 
 export type MobileMemoUpdateSyncPayload = {
   memoId: string;
@@ -421,18 +422,9 @@ const syncMobileQueueItem = async (client: ReturnType<typeof createMobileEdgeEve
 };
 
 const readMobileSyncQueue = async (scope: string): Promise<MobileSyncQueueItem[]> => {
-  const storageKey = getSyncQueueStorageKey(scope);
-  let rawValue = await AsyncStorage.getItem(storageKey);
-
-  if (!rawValue) {
-    const legacyValue = await AsyncStorage.getItem(LEGACY_SYNC_QUEUE_KEY);
-    if (legacyValue) {
-      rawValue = legacyValue;
-      await AsyncStorage.setItem(storageKey, legacyValue);
-      await AsyncStorage.removeItem(LEGACY_SYNC_QUEUE_KEY);
-    }
-  }
-
+  // Never infer ownership of unscoped v1 edits or case-folded v2 paths.
+  // Normal reads, writes and retries touch only the active instance.
+  const rawValue = await AsyncStorage.getItem(getSyncQueueStorageKey(scope));
   if (!rawValue) {
     return [];
   }
@@ -565,7 +557,44 @@ const mutateMobileSyncQueue = async (scope: string, mutate: (items: MobileSyncQu
   await operation;
 };
 
-const getSyncQueueStorageKey = (scope: string) => `${SYNC_QUEUE_KEY_PREFIX}:${encodeURIComponent(scope.trim().toLowerCase())}`;
+const getSyncQueueStorageKey = (scope: string) => {
+  const { instance, legacyPath } = getMobileInstanceScope(scope);
+  return legacyPath
+    ? `edgeever.mobile.syncQueue.v3:${encodeURIComponent(instance)}`
+    : v2QueueKey(instance);
+};
+
+/**
+ * Read-only recovery for edits whose original destination cannot be inferred.
+ * Expose only text for manual recovery, never queue IDs or retryable payloads.
+ * Keep the originals even when a new edit uses the same memo ID.
+ */
+export const readMobileOfflineRecovery = async (scope: string): Promise<string[]> => {
+  const { legacyPath } = getMobileInstanceScope(scope);
+  const keys = [LEGACY_SYNC_QUEUE_KEY];
+  if (legacyPath) keys.push(v2QueueKey(legacyPath));
+  const drafts: string[] = [];
+  for (const key of keys) {
+    const raw = await AsyncStorage.getItem(key);
+    if (!raw) continue;
+    let items: unknown;
+    try {
+      items = JSON.parse(raw);
+    } catch {
+      // An unreadable archive must not prevent recovery of a second one.
+      continue;
+    }
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      if (!isMobileSyncQueueItem(item)) continue;
+      const { title, contentMarkdown, tags } = item.payload;
+      if (typeof title !== "string" || typeof contentMarkdown !== "string") continue;
+      const labels = Array.isArray(tags) ? tags.filter((tag) => typeof tag === "string") : [];
+      drafts.push([`# ${title}`, labels.map((tag) => `#${tag}`).join(" "), "", contentMarkdown].join("\n"));
+    }
+  }
+  return drafts;
+};
 
 const summarizeMobileSyncQueue = (items: MobileSyncQueueItem[]) =>
   summarizeSyncQueue(items);

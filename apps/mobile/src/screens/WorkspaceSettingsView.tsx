@@ -20,6 +20,7 @@ import { useMobileUpdate } from "../lib/mobile-update";
 import type { MobileLocalePreference } from "../lib/preferences";
 import { useSession } from "../lib/session";
 import { loadMobileSyncQueueSummary } from "../lib/sync-queue";
+import { OfflineDraftRecovery } from "./OfflineDraftRecovery";
 import { AccountSecurityPanel } from "./AccountSecurityModal";
 import { getResolvedMobileLocale, isEnglishMobileLocale } from "./workspace-utils";
 import { styles } from "./workspace-styles";
@@ -437,6 +438,9 @@ export const SettingsView = ({
       <ScrollView contentContainerStyle={styles.settingsScrollContent} keyboardShouldPersistTaps="handled" style={styles.viewBody}>
         {activeTab === null ? (
           <View style={styles.settingsDetailList}>
+            {syncQueueScope ? (
+              <OfflineDraftRecovery key={JSON.stringify([syncQueueScope, currentUser?.id])} scope={syncQueueScope} />
+            ) : null}
             <View style={styles.settingsMenu}>
               {tabs.map((tab, index) => (
                 <Pressable key={tab.key} onPress={() => setActiveTab(tab.key)} style={[styles.settingsMenuRow, index > 0 && styles.settingsMenuRowBorder]}>
