@@ -26,9 +26,12 @@ const {
   markMobileMemoUpdateError,
   queueMobileMemoCreate,
   queueMobileMemoUpdate,
+  readMobileOfflineRecovery,
   syncMobileQueuedChanges,
 } = await import("./sync-queue");
 const { writeMobileMemoDraft, clearMobileMemoDraft } = await import("./mobile-drafts");
+
+const { createMobileDataScope } = await import("./mobile-instance-scope");
 
 const basePayload = {
   memoId: "memo-1",
@@ -50,6 +53,85 @@ test("keeps pending updates isolated by instance", async () => {
 
   expect((await listMobileSyncQueueItems("https://one.example"))[0]?.payload.title).toBe("First");
   expect((await listMobileSyncQueueItems("https://two.example"))[0]?.payload.title).toBe("Second instance");
+});
+
+const archivedEdits = (body: string) => JSON.stringify([{
+  id: "memo.update:memo-1",
+  kind: "memo.update",
+  memoId: "memo-1",
+  status: "pending",
+  payload: { ...basePayload, contentMarkdown: body },
+  attemptCount: 0,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+}]);
+
+test("leaves unscoped edits in place regardless of which instance opens or retries first", async () => {
+  const key = "edgeever.mobile.syncQueue.v1";
+  const before = archivedEdits("offline draft");
+  storage.set(key, before);
+  for (const scope of ["https://two.example", "https://one.example"]) {
+    expect(await listMobileSyncQueueItems(scope)).toEqual([]);
+    const result = await syncMobileQueuedChanges({} as never, scope, { force: true });
+    expect(result.attempted).toBe(0);
+    expect(await readMobileOfflineRecovery(scope)).toHaveLength(1);
+  }
+  await queueMobileMemoUpdate("https://one.example", basePayload);
+  expect(storage.get(key)).toBe(before);
+  expect((await readMobileOfflineRecovery("https://one.example"))[0]).toContain("offline draft");
+});
+
+test("keeps root v2 updates live when a legacy archive also exists", async () => {
+  const root = "https://one.example:8443";
+  const key = "edgeever.mobile.syncQueue.v2:" + encodeURIComponent(root);
+  storage.set(key, archivedEdits("known destination"));
+  storage.set("edgeever.mobile.syncQueue.v1", archivedEdits("unknown destination"));
+  const alias = "  HTTPS://ONE.example:8443/  ";
+  expect((await listMobileSyncQueueItems(alias))[0]?.payload.contentMarkdown).toBe("known destination");
+  expect(await readMobileOfflineRecovery(alias)).toHaveLength(1);
+  expect(createMobileDataScope(alias, "U")).toBe(root + "|U");
+  await clearMobileMemoUpdateQueueItem(alias, "memo-1");
+  expect(await listMobileSyncQueueItems(root)).toEqual([]);
+  expect(storage.get("edgeever.mobile.syncQueue.v1")).toBe(archivedEdits("unknown destination"));
+});
+
+test("keeps case-sensitive deployment paths separate in the queue and mirror", async () => {
+  const upper = "https://one.example/Group";
+  const lower = "https://one.example/group";
+  const alias = "HTTPS://ONE.EXAMPLE/Group///";
+  await queueMobileMemoUpdate(upper, { ...basePayload, title: "Upper" });
+  expect(await listMobileSyncQueueItems(lower)).toEqual([]);
+  await queueMobileMemoUpdate(lower, { ...basePayload, title: "Lower" });
+  expect((await listMobileSyncQueueItems(alias))[0]?.payload.title).toBe("Upper");
+  expect((await listMobileSyncQueueItems(lower))[0]?.payload.title).toBe("Lower");
+  expect(createMobileDataScope(upper, "U")).toBe(createMobileDataScope(alias, "U"));
+  expect(createMobileDataScope(upper, "U") === createMobileDataScope(lower, "U")).toBe(false);
+  expect(createMobileDataScope(lower, "U") === lower + "|U").toBe(false);
+  await cancelMobileMemoQueueItems(alias, "memo-1");
+  expect(await listMobileSyncQueueItems(upper)).toEqual([]);
+  expect((await listMobileSyncQueueItems(lower))[0]?.payload.title).toBe("Lower");
+});
+
+test("holds the folded v2 archive for manual recovery even on an all-lowercase path", async () => {
+  const path = "https://one.example/group";
+  const key = "edgeever.mobile.syncQueue.v2:" + encodeURIComponent(path);
+  const original = archivedEdits("old path\nwith line breaks  ");
+  storage.set(key, original);
+  storage.set("edgeever.mobile.syncQueue.v1", archivedEdits("unscoped"));
+  for (const scope of [path, "https://one.example/Group"]) {
+    expect(await listMobileSyncQueueItems(scope)).toEqual([]);
+    expect((await syncMobileQueuedChanges({} as never, scope, { force: true })).attempted).toBe(0);
+    const drafts = await readMobileOfflineRecovery(scope);
+    expect(drafts).toHaveLength(2);
+    expect(drafts[1]).toContain("old path\nwith line breaks  ");
+    await queueMobileMemoUpdate(scope, basePayload);
+    expect(storage.get(key)).toBe(original);
+  }
+  expect(await readMobileOfflineRecovery("https://other.example/group")).toHaveLength(1);
+  expect(await readMobileOfflineRecovery("https://one.example/other")).toHaveLength(1);
+  storage.set("edgeever.mobile.syncQueue.v1", "broken");
+  expect(await readMobileOfflineRecovery(path)).toHaveLength(1);
+  expect(storage.get("edgeever.mobile.syncQueue.v1")).toBe("broken");
 });
 
 test("keeps a stale mobile edit as an explicit conflict without overwriting the cloud note", async () => {

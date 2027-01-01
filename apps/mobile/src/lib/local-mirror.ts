@@ -50,8 +50,7 @@ type MobileLocalMirrorSyncOptions = {
   onBootstrapProgress?: (progress: MobileBootstrapProgress) => void | Promise<void>;
 };
 
-export const createMobileDataScope = (baseUrl: string, userId?: string | null) =>
-  `${baseUrl.trim().toLowerCase()}|${userId ?? "anonymous"}`;
+export { createMobileDataScope } from "./mobile-instance-scope";
 
 export const isMobileLocalMirrorInitialized = async (scope: string) => {
   const db = await getDatabase();
